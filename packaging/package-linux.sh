@@ -75,8 +75,8 @@ Manual install (per-user):
   install -Dm644 graft.desktop ~/.local/share/applications/graft.desktop
 
 Requires a running X11 or Wayland session and the system libraries
-upstream lists for Linux builds (gtk3, dbus, fontconfig, xkbcommon,
-alsa, udev). Upstream: https://github.com/anomalyco/graft
+upstream lists for Linux builds (gtk3, dbus, fontconfig, xkbcommon +
+xkbcommon-x11, alsa, udev). Upstream: https://github.com/anomalyco/graft
 EOF
 
 mkdir -p "$(dirname "$OUT")"
