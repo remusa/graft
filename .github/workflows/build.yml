@@ -4,7 +4,8 @@ name: Build Graft (macOS arm64)
 # publishes no releases — four commits, clippy-only CI — so this workflow
 # is what the personal Homebrew tap's `graft` cask ultimately pins.
 # Modelled on remusa/ladybird-builds: a scheduled poll that skips when
-# Linux arm64 (mars) + x86_64 jobs build alongside macOS; publish only
+# macOS, Linux (arm64 for mars + x86_64), and Windows jobs build side
+# by side; publish only
 # fires when every platform job succeeds (ladybird all-assets gate),
 # so a release never goes out half-built.
 # the current HEAD is already released, a refuse-to-overwrite publish,
@@ -275,8 +276,66 @@ jobs:
           name: graft-linux-${{ matrix.arch }}-${{ needs.resolve.outputs.version }}
           path: dist/Graft-${{ needs.resolve.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
 
+  build-windows:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.should_build == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: graft-cargo-windows-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            graft-cargo-windows-x64-
+
+      - name: Build release binary
+        run: cargo build --release --locked -p graft
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          & packaging/package-windows.ps1 target/release/graft.exe `
+            "${{ needs.resolve.outputs.version }}" `
+            "dist/Graft-${{ needs.resolve.outputs.version }}-windows-x64.zip"
+          Get-ChildItem dist/
+
+      - name: Smoke test (bundled app launches)
+        shell: pwsh
+        run: |
+          $smoke = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\smoke"
+          Expand-Archive "dist/Graft-${{ needs.resolve.outputs.version }}-windows-x64.zip" -DestinationPath $smoke
+          git init -q "$smoke\repo"
+          $proc = Start-Process -FilePath "$smoke\graft.exe" -ArgumentList "`"$smoke\repo`"" -PassThru
+          Start-Sleep 8
+          if (-not $proc.HasExited) {
+            Write-Host "smoke ok: graft.exe survived 8s on a live repo"
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "::error::smoke failed: graft.exe exited or crashed on launch (exit $($proc.ExitCode))"
+            exit 1
+          }
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-windows-x64-${{ needs.resolve.outputs.version }}
+          path: dist/Graft-${{ needs.resolve.outputs.version }}-windows-x64.zip
+
   publish:
-    needs: [resolve, build-macos, build-linux]
+    needs: [resolve, build-macos, build-linux, build-windows]
     if: ${{ needs.resolve.outputs.should_build == 'true' && needs.resolve.outputs.exists != 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -315,6 +374,7 @@ jobs:
             "dist/Graft-${{ needs.resolve.outputs.version }}-macos-arm64.zip" \
             "dist/Graft-${{ needs.resolve.outputs.version }}-linux-arm64.tar.gz" \
             "dist/Graft-${{ needs.resolve.outputs.version }}-linux-x86_64.tar.gz" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-windows-x64.zip" \
             --title "Graft $TAG" \
             --latest \
             --notes "Unofficial macOS arm64 build from the remusa/graft fork.
@@ -327,15 +387,16 @@ jobs:
 
           Upstream: https://github.com/anomalyco/graft
           
-          Linux (arm64/x86_64) tarballs: extract and follow README.linux.txt inside for a per-user install."
+          Linux (arm64/x86_64) tarballs: extract and follow README.linux.txt inside for a per-user install.
+          Windows (x64 zip): unzip and run graft.exe (unsigned, SmartScreen may warn), or scoop install remusa/graft."
 
   # Separate job on purpose: when the macOS job dies unacquired
   # (runner capacity — 15m, no step runs), an in-job notify step
   # dies with it and the failure is silent (schedule run
   # 51608764028). A ubuntu job needing build still runs.
   notify:
-    needs: [resolve, build-macos, build-linux, publish]
-    if: ${{ !cancelled() && (needs.resolve.result == 'failure' || needs.build-macos.result == 'failure' || needs.build-linux.result == 'failure' || needs.publish.result == 'failure') && github.event_name == 'schedule' }}
+    needs: [resolve, build-macos, build-linux, build-windows, publish]
+    if: ${{ !cancelled() && (needs.resolve.result == 'failure' || needs.build-macos.result == 'failure' || needs.build-linux.result == 'failure' || needs.build-windows.result == 'failure' || needs.publish.result == 'failure') && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     steps:
       - name: Notify failure
