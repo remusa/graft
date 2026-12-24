@@ -4,6 +4,9 @@ name: Build Graft (macOS arm64)
 # publishes no releases — four commits, clippy-only CI — so this workflow
 # is what the personal Homebrew tap's `graft` cask ultimately pins.
 # Modelled on remusa/ladybird-builds: a scheduled poll that skips when
+# Linux arm64 (mars) + x86_64 jobs build alongside macOS; publish only
+# fires when every platform job succeeds (ladybird all-assets gate),
+# so a release never goes out half-built.
 # the current HEAD is already released, a refuse-to-overwrite publish,
 # and a failure issue instead of a LAN webhook (GitHub runners cannot
 # reach n8n.home.arpa).
@@ -46,19 +49,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    # Pin macos-15 (arm64), not macos-latest: on 2026-12-24 three
-    # consecutive macos-latest jobs died unacquired ("capacity
-    # constraints, jobs targeting macOS arm64 runners") while
-    # remusa/ladybird-builds jobs on macos-15 acquired runners and
-    # ran 48-89 min builds the same days. macos-latest in Dec 2026
-    # is a scarcer arm64 pool; macos-15 is the proven one.
-    runs-on: macos-15 # arm64
-    timeout-minutes: 60
+  resolve:
+    runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
+      exists: ${{ steps.existing.outputs.exists }}
+      should_build: ${{ steps.existing.outputs.should_build }}
     steps:
       - name: Checkout fork
         uses: actions/checkout@v7
@@ -79,6 +77,7 @@ jobs:
       # Every gh call in this workflow therefore pins
       # --repo "${{ github.repository }}" explicitly. (Run 51494125726:
       # release creation targeted upstream and refused the local tag.)
+
       - name: Sync upstream main
         if: ${{ github.event.inputs.ref == '' }}
         run: |
@@ -119,16 +118,34 @@ jobs:
           if gh release view --repo "${{ github.repository }}" "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
             echo "::notice::${{ steps.version.outputs.tag }} already released — skipping"
             echo "exists=true" >> "$GITHUB_OUTPUT"
+            EXISTS=true
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
+            EXISTS=false
+          fi
+          if [ "$EXISTS" = "true" ] && [ "${{ github.event.inputs.force }}" != "true" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
+  build-macos:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.should_build == 'true' }}
+    runs-on: macos-15 # arm64
+    timeout-minutes: 60
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
       - name: Install Rust (stable)
-        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        if: needs.resolve.outputs.should_build == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
-        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        if: needs.resolve.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -142,26 +159,26 @@ jobs:
             graft-cargo-${{ runner.os }}-
 
       - name: Build release binary
-        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        if: needs.resolve.outputs.should_build == 'true'
         run: cargo build --release --locked -p graft
 
       - name: Package Graft.app
-        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        if: needs.resolve.outputs.should_build == 'true'
         run: |
           packaging/package-macos.sh target/release/graft \
-            "${{ steps.version.outputs.version }}" \
-            "dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip"
+            "${{ needs.resolve.outputs.version }}" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-macos-arm64.zip"
           ls -lh dist/
 
       - name: Smoke test (bundled app launches)
-        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        if: needs.resolve.outputs.should_build == 'true'
         run: |
           # --snap is a debug-only Rune tooling mode (upstream does not
           # enable the `tooling` feature), so a release smoke test is a
           # launch check: start on a real git repo, require it alive
           # after 8s, then stop it.
           SMOKE_DIR="$(mktemp -d)"
-          ditto -x -k dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip "$SMOKE_DIR"
+          ditto -x -k dist/Graft-${{ needs.resolve.outputs.version }}-macos-arm64.zip "$SMOKE_DIR"
           git init -q "$SMOKE_DIR/repo"
           "$SMOKE_DIR/Graft.app/Contents/MacOS/graft" "$SMOKE_DIR/repo" &
           PID=$!
@@ -174,12 +191,108 @@ jobs:
             exit 1
           fi
 
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-macos-arm64-${{ needs.resolve.outputs.version }}
+          path: dist/Graft-${{ needs.resolve.outputs.version }}-macos-arm64.zip
+
+  build-linux:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.should_build == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libgtk-3-dev libudev-dev libxkbcommon-dev pkg-config xvfb
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: graft-cargo-linux-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            graft-cargo-linux-${{ matrix.arch }}-
+
+      - name: Build release binary
+        run: cargo build --release --locked -p graft
+
+      - name: Package tarball
+        run: |
+          packaging/package-linux.sh target/release/graft \
+            "${{ needs.resolve.outputs.version }}" "${{ matrix.arch }}" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-linux-${{ matrix.arch }}.tar.gz"
+          ls -lh dist/
+
+      - name: Smoke test (binary launches under Xvfb)
+        run: |
+          # No display on a hosted runner: xvfb-run provides one.
+          # --snap is debug-only tooling, so this is the same launch
+          # check as macOS: alive after 8s on a live repo, then stop.
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "dist/Graft-${{ needs.resolve.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" -C "$SMOKE_DIR"
+          git init -q "$SMOKE_DIR/repo"
+          xvfb-run -a "$SMOKE_DIR"/graft-*-linux-*/graft "$SMOKE_DIR/repo" &
+          PID=$!
+          sleep 8
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "smoke ok: graft survived 8s on a live repo"
+            kill "$PID" || true
+            sleep 1
+            pkill -x graft || true
+          else
+            echo "::error::smoke failed: graft exited or crashed on launch"
+            exit 1
+          fi
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-linux-${{ matrix.arch }}-${{ needs.resolve.outputs.version }}
+          path: dist/Graft-${{ needs.resolve.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+
+  publish:
+    needs: [resolve, build-macos, build-linux]
+    if: ${{ needs.resolve.outputs.should_build == 'true' && needs.resolve.outputs.exists != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish release
-        if: steps.existing.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
+          TAG="${{ needs.resolve.outputs.tag }}"
           # Refuse to overwrite: a published tag is immutable because the
           # tap pins its sha256. Rebuilding the same HEAD must skip
           # (handled above), never silently replace bytes.
@@ -196,26 +309,30 @@ jobs:
             git push origin "$TAG"
           fi
           gh release create --repo "${{ github.repository }}" "$TAG" \
-            "dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-macos-arm64.zip" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-linux-arm64.tar.gz" \
+            "dist/Graft-${{ needs.resolve.outputs.version }}-linux-x86_64.tar.gz" \
             --title "Graft $TAG" \
             --latest \
             --notes "Unofficial macOS arm64 build from the remusa/graft fork.
 
-          Built from \`${{ steps.version.outputs.sha }}\` (upstream: anomalyco/graft).
+          Built from \`${{ needs.resolve.outputs.sha }}\` (upstream: anomalyco/graft).
           Ad-hoc signed, not notarized: after a manual download run
           \`xattr -dr com.apple.quarantine /Applications/Graft.app\`
           or right-click → Open on first launch. The personal tap
           cask (remusa/tap/graft) handles this automatically.
 
-          Upstream: https://github.com/anomalyco/graft"
+          Upstream: https://github.com/anomalyco/graft
+          
+          Linux (arm64/x86_64) tarballs: extract and follow README.linux.txt inside for a per-user install."
 
   # Separate job on purpose: when the macOS job dies unacquired
   # (runner capacity — 15m, no step runs), an in-job notify step
   # dies with it and the failure is silent (schedule run
   # 51608764028). A ubuntu job needing build still runs.
   notify:
-    needs: build
-    if: ${{ needs.build.result == 'failure' && github.event_name == 'schedule' }}
+    needs: [resolve, build-macos, build-linux, publish]
+    if: ${{ !cancelled() && (needs.resolve.result == 'failure' || needs.build-macos.result == 'failure' || needs.build-linux.result == 'failure' || needs.publish.result == 'failure') && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     steps:
       - name: Notify failure
