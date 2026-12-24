@@ -209,8 +209,16 @@ jobs:
 
           Upstream: https://github.com/anomalyco/graft"
 
+  # Separate job on purpose: when the macOS job dies unacquired
+  # (runner capacity — 15m, no step runs), an in-job notify step
+  # dies with it and the failure is silent (schedule run
+  # 51608764028). A ubuntu job needing build still runs.
+  notify:
+    needs: build
+    if: ${{ needs.build.result == 'failure' && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Notify failure
-        if: failure() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
