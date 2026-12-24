@@ -68,6 +68,11 @@ jobs:
           echo "::error::selftest_failure requested — exercising the notify step"
           exit 1
 
+      # NOTE: adding the `upstream` remote below makes gh(1) resolve
+      # anomalyco/graft as "the" repo (it prefers an upstream remote).
+      # Every gh call in this workflow therefore pins
+      # --repo "${{ github.repository }}" explicitly. (Run 51494125726:
+      # release creation targeted upstream and refused the local tag.)
       - name: Sync upstream main
         if: ${{ github.event.inputs.ref == '' }}
         run: |
@@ -105,7 +110,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+          if gh release view --repo "${{ github.repository }}" "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
             echo "::notice::${{ steps.version.outputs.tag }} already released — skipping"
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
@@ -172,13 +177,19 @@ jobs:
           # Refuse to overwrite: a published tag is immutable because the
           # tap pins its sha256. Rebuilding the same HEAD must skip
           # (handled above), never silently replace bytes.
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view --repo "${{ github.repository }}" "$TAG" >/dev/null 2>&1; then
             echo "::error::$TAG already exists; refusing to overwrite"
             exit 1
           fi
-          git tag "$TAG"
-          git push origin "$TAG"
-          gh release create "$TAG" \
+          # Tag may already be on the remote if a previous run pushed it
+          # and then died before creating the release.
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "tag $TAG already on remote — reusing it"
+          else
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+          gh release create --repo "${{ github.repository }}" "$TAG" \
             "dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip" \
             --title "Graft $TAG" \
             --latest \
@@ -201,9 +212,9 @@ jobs:
           BODY="The scheduled Graft build failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
           Check the log, fix forward (upstream churn is the usual cause: compare against anomalyco/graft), and re-dispatch with \`ref\` set to the last known-good full SHA if upstream main is broken."
-          EXISTING="$(gh issue list --search "in:title $TITLE" --state open --json number --jq '.[0].number // empty')"
+          EXISTING="$(gh issue list --repo "${{ github.repository }}" --search "in:title $TITLE" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --body "Another scheduled failure: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            gh issue comment --repo "${{ github.repository }}" "$EXISTING" --body "Another scheduled failure: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           else
-            gh issue create --title "$TITLE" --body "$BODY"
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
           fi
