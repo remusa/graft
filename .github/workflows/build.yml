@@ -47,7 +47,13 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest # arm64
+    # Pin macos-15 (arm64), not macos-latest: on 2026-12-24 three
+    # consecutive macos-latest jobs died unacquired ("capacity
+    # constraints, jobs targeting macOS arm64 runners") while
+    # remusa/ladybird-builds jobs on macos-15 acquired runners and
+    # ran 48-89 min builds the same days. macos-latest in Dec 2026
+    # is a scarcer arm64 pool; macos-15 is the proven one.
+    runs-on: macos-15 # arm64
     timeout-minutes: 60
     outputs:
       tag: ${{ steps.version.outputs.tag }}
