@@ -1,5 +1,6 @@
 /target
-Cargo.lock
+# Cargo.lock is committed in this fork (upstream gitignores it):
+# release builds run --locked so a release is reproducible.
 .DS_Store
 *.png
 *.mov

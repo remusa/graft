@@ -41,3 +41,7 @@ cargo run -p graft -- --scene changes-dark --size 1280x820 --scale 2 --settle --
 ## License
 
 MIT
+
+## Fork releases (remusa/graft)
+
+This fork of `anomalyco/graft` exists to publish macOS arm64 builds, which upstream does not release. `.github/workflows/build.yml` merges `upstream/main`, builds with the committed `Cargo.lock`, packages `Graft.app` via `packaging/package-macos.sh` (ad-hoc signed, not notarized), smoke-tests a launch, and publishes `Graft-<version>-macos-arm64.zip` under a `v0.1.0-<shortsha>` tag. That zip is what the `graft` cask in `remusa/homebrew-tap` pins. The app icon (`apps/desktop/assets/graft.ico`) is salvaged from `frangcisneros/graft@9d03376`; that commit itself is not taken — it does not compile (it includes a `graft-icon.png` that was never committed).

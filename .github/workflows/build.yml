@@ -1,0 +1,209 @@
+name: Build Graft (macOS arm64)
+
+# Release producer for the remusa/graft fork. Upstream (anomalyco/graft)
+# publishes no releases — four commits, clippy-only CI — so this workflow
+# is what the personal Homebrew tap's `graft` cask ultimately pins.
+# Modelled on remusa/ladybird-builds: a scheduled poll that skips when
+# the current HEAD is already released, a refuse-to-overwrite publish,
+# and a failure issue instead of a LAN webhook (GitHub runners cannot
+# reach n8n.home.arpa).
+#
+# Version scheme: v<marketing>-<shortsha-of-HEAD-built>, e.g.
+# v0.1.0-b4514343. The tap updater strips the leading v, giving the cask
+# version 0.1.0-b4514343 (the pythonscad git-describe shape). Marketing
+# version comes from apps/desktop/Cargo.toml (still 0.1.0 upstream);
+# the sha is of the fork HEAD actually built, so a packaging-only
+# change still gets a fresh tag instead of colliding with the release
+# it rebuilds. No `+buildmeta` (Homebrew version tokenisation) and no
+# bare dates (same-day re-dispatch collisions).
+
+on:
+  schedule:
+    # Daily 07:17 UTC = 01:17 local (CST, UTC-6): off-peak, and a failure
+    # is hours old by morning rather than minutes.
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Fork ref to build (branch, tag, or full 40-char SHA). Empty = main after upstream sync."
+        type: string
+        default: ""
+      force:
+        description: "Rebuild even if this HEAD already has a release (publishes nothing new if the tag exists)."
+        type: boolean
+        default: false
+      selftest_failure:
+        description: "Fail immediately, to test the failure notification (no build)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: graft-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest # arm64
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          # Full history: the sync step merges upstream/main, and a
+          # shallow clone cannot merge what it does not have.
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Self-test failure hook
+        if: ${{ github.event.inputs.selftest_failure == 'true' }}
+        run: |
+          echo "::error::selftest_failure requested — exercising the notify step"
+          exit 1
+
+      - name: Sync upstream main
+        if: ${{ github.event.inputs.ref == '' }}
+        run: |
+          git remote add upstream https://github.com/anomalyco/graft.git
+          git fetch --no-tags upstream main
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          echo "upstream/main = $UPSTREAM_SHA"
+          # Our commits sit on top of upstream; merging (never rebasing)
+          # keeps that true. A conflict fails the run loudly — resolve
+          # it by hand on a branch, do not force anything.
+          BEFORE="$(git rev-parse HEAD)"
+          git merge --no-edit FETCH_HEAD
+          if [ "$(git rev-parse HEAD)" != "$BEFORE" ]; then
+            git push origin HEAD:main
+            echo "pushed upstream sync to main"
+          else
+            echo "already in sync with upstream/main"
+          fi
+
+      - name: Resolve version
+        id: version
+        run: |
+          MARKETING="$(awk '/^version = / { gsub(/"/, "", $3); print $3; exit }' apps/desktop/Cargo.toml)"
+          test -n "$MARKETING"
+          SHORT="$(git rev-parse --short=8 HEAD)"
+          VERSION="${MARKETING}-${SHORT}"
+          TAG="v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "building $TAG from $(git rev-parse HEAD)"
+
+      - name: Check existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "::notice::${{ steps.version.outputs.tag }} already released — skipping"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust (stable)
+        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Cargo.lock is committed in this fork, so the key is stable;
+          # restore-keys means a lockfile change still reuses most of it.
+          key: graft-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            graft-cargo-${{ runner.os }}-
+
+      - name: Build release binary
+        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        run: cargo build --release --locked -p graft
+
+      - name: Package Graft.app
+        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        run: |
+          packaging/package-macos.sh target/release/graft \
+            "${{ steps.version.outputs.version }}" \
+            "dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip"
+          ls -lh dist/
+
+      - name: Smoke test (bundled app launches)
+        if: steps.existing.outputs.exists != 'true' || github.event.inputs.force == 'true'
+        run: |
+          # --snap is a debug-only Rune tooling mode (upstream does not
+          # enable the `tooling` feature), so a release smoke test is a
+          # launch check: start on a real git repo, require it alive
+          # after 8s, then stop it.
+          SMOKE_DIR="$(mktemp -d)"
+          ditto -x -k dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip "$SMOKE_DIR"
+          git init -q "$SMOKE_DIR/repo"
+          "$SMOKE_DIR/Graft.app/Contents/MacOS/graft" "$SMOKE_DIR/repo" &
+          PID=$!
+          sleep 8
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "smoke ok: Graft.app survived 8s on a live repo"
+            kill "$PID" || true
+          else
+            echo "::error::smoke failed: Graft.app exited or crashed on launch"
+            exit 1
+          fi
+
+      - name: Publish release
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          # Refuse to overwrite: a published tag is immutable because the
+          # tap pins its sha256. Rebuilding the same HEAD must skip
+          # (handled above), never silently replace bytes.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG already exists; refusing to overwrite"
+            exit 1
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" \
+            "dist/Graft-${{ steps.version.outputs.version }}-macos-arm64.zip" \
+            --title "Graft $TAG" \
+            --latest \
+            --notes "Unofficial macOS arm64 build from the remusa/graft fork.
+
+          Built from \`${{ steps.version.outputs.sha }}\` (upstream: anomalyco/graft).
+          Ad-hoc signed, not notarized: after a manual download run
+          \`xattr -dr com.apple.quarantine /Applications/Graft.app\`
+          or right-click → Open on first launch. The personal tap
+          cask (remusa/tap/graft) handles this automatically.
+
+          Upstream: https://github.com/anomalyco/graft"
+
+      - name: Notify failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Nightly build failure"
+          BODY="The scheduled Graft build failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          Check the log, fix forward (upstream churn is the usual cause: compare against anomalyco/graft), and re-dispatch with \`ref\` set to the last known-good full SHA if upstream main is broken."
+          EXISTING="$(gh issue list --search "in:title $TITLE" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "Another scheduled failure: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi

@@ -1,0 +1,10 @@
+# Dependabot owns github-actions only (weekly), matching the other
+# remusa build forks. Rust dependencies stay pinned by the workspace
+# revs in Cargo.toml + the committed Cargo.lock; upstream syncs land
+# via the build workflow's merge step, not Dependabot PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
